@@ -17,7 +17,7 @@ require_relative 'nusadb/connection'
 #   conn.query('SELECT id, name FROM t WHERE id = $1', [1]).each { |row| p row }
 #   conn.close
 module NusaDB
-  VERSION = '0.1.0'
+  VERSION = '0.2.0'
 
   # Open a connection (see Connection#initialize for options).
   def self.connect(**options)
