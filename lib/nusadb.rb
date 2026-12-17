@@ -1,10 +1,13 @@
 # frozen_string_literal: true
 
+require_relative 'nusadb/errors'
 require_relative 'nusadb/protocol'
+require_relative 'nusadb/transport'
+require_relative 'nusadb/params'
 require_relative 'nusadb/scram'
 require_relative 'nusadb/connection'
 
-# NusaDB — pure-Ruby client for the Nusa Wire Protocol (PROTOCOL_VERSION 1.1).
+# NusaDB — pure-Ruby client for the Nusa Wire Protocol (PROTOCOL_VERSION 1.4).
 #
 # Example:
 #

@@ -20,8 +20,10 @@ module NusaDB
     attr_reader :client_first_bare, :full_client_first
 
     def initialize(user)
-      nonce = [SecureRandom.random_bytes(18)].pack('m0')
-      @client_first_bare = "n=#{user},r=#{nonce}"
+      @nonce = [SecureRandom.random_bytes(18)].pack('m0')
+      # "," and "=" have a meaning of their own in a SCRAM message.
+      name = user.to_s.gsub('=', '=3D').gsub(',', '=2C')
+      @client_first_bare = "n=#{name},r=#{@nonce}"
       @full_client_first = GS2_HEADER + @client_first_bare
       @expected_signature = ''
     end
@@ -44,6 +46,11 @@ module NusaDB
         raise NusaError.new('nusadb: malformed server-first message', '08P01')
       end
 
+      # The server must extend our nonce: one that does not is answering some other exchange.
+      unless combined_nonce.length > @nonce.length && combined_nonce.start_with?(@nonce)
+        raise NusaError.new('nusadb: the server did not extend the client nonce', '28000')
+      end
+
       salted = OpenSSL::PKCS5.pbkdf2_hmac(password, salt, iterations, 32, OpenSSL::Digest::SHA256.new)
       client_key = hmac(salted, 'Client Key')
       stored_key = OpenSSL::Digest::SHA256.digest(client_key)
@@ -64,15 +71,21 @@ module NusaDB
       server_final.split(',').each do |field|
         got = field[2..] if field.start_with?('v=')
       end
-      OpenSSL.fixed_length_secure_compare(got, @expected_signature)
-    rescue ArgumentError
-      false # lengths differ
+      secure_compare(got, @expected_signature)
     end
 
     private
 
     def hmac(key, msg)
       OpenSSL::HMAC.digest('SHA256', key, msg)
+    end
+
+    # Compares in constant time for strings of the same length. OpenSSL.fixed_length_secure_compare
+    # would do, but Ruby 2.7's openssl does not have it.
+    def secure_compare(a, b)
+      return false unless a.bytesize == b.bytesize
+
+      a.bytes.zip(b.bytes).reduce(0) { |acc, (x, y)| acc | (x ^ y) }.zero?
     end
 
     def xor(a, b)
