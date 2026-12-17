@@ -1,12 +1,10 @@
 name: CI
 
-# Checks the code, not the database: nothing here talks to a server. This repository ships the
-# driver alone and cannot build a `nusadb-server`, so the suites under test/ are run by hand
-# (they boot a real server -- see test/server.rb) rather than pretended at in CI.
-#
-# What CI can prove without one, it proves for real: every file parses on every Ruby the gemspec
-# claims, the driver loads (including under Bundler), the ActiveRecord adapter is resolvable the way
-# ActiveRecord itself resolves it, and the gem that would be pushed builds, packages and installs.
+# The suites under test/ boot a real server (see test/server.rb). This repository cannot build one,
+# so CI takes `nusadb-server` out of the published nusadb/nusadb image and runs them against it, on
+# every Ruby the gemspec claims and every ActiveRecord the adapter supports. CI also proves that the
+# driver loads under Bundler, that ActiveRecord resolves the adapter the way it does in an app, and
+# that the gem that would be pushed builds, packages and installs.
 
 on:
   push:
@@ -59,6 +57,20 @@ jobs:
           bundle install
           bundle exec ruby -Ilib -r nusadb -e 'puts "nusadb #{NusaDB::VERSION} loaded under bundler"'
           rm -f Gemfile Gemfile.lock
+
+      - name: Take the server out of its image
+        run: |
+          docker pull -q nusadb/nusadb:latest
+          id=$(docker create nusadb/nusadb:latest)
+          docker cp "$id:/usr/local/bin/nusadb-server" "$RUNNER_TEMP/nusadb-server"
+          docker rm "$id"
+          "$RUNNER_TEMP/nusadb-server" --version
+
+      # The certificates the TLS tests need are made by the test itself, on every run.
+      - name: Test
+        env:
+          NUSADB_SERVER_BIN: ${{ runner.temp }}/nusadb-server
+        run: ruby -w test/test.rb
 
   # The ActiveRecord adapter is an optional extra -- the driver deliberately does not depend on
   # ActiveRecord -- so it gets its own job, against real ActiveRecord releases.
@@ -115,6 +127,18 @@ jobs:
             end
             puts "#{expected} resolvable via #{how} on activerecord #{ActiveRecord::VERSION::STRING}"
           '
+
+      - name: Take the server out of its image
+        run: |
+          docker pull -q nusadb/nusadb:latest
+          id=$(docker create nusadb/nusadb:latest)
+          docker cp "$id:/usr/local/bin/nusadb-server" "$RUNNER_TEMP/nusadb-server"
+          docker rm "$id"
+
+      - name: Test the adapter
+        env:
+          NUSADB_SERVER_BIN: ${{ runner.temp }}/nusadb-server
+        run: ruby test/test_activerecord.rb
 
   # A release builds and pushes from this same gemspec, so build it on every push: a gemspec that
   # RubyGems would reject, or a file list that quietly drops the ActiveRecord adapter, should fail
