@@ -1,16 +1,16 @@
 # frozen_string_literal: true
 
 module NusaDB
-  # Low-level Nusa Wire Protocol codec (docs/wire-protocol.md, PROTOCOL_VERSION 1.1).
+  # Low-level Nusa Wire Protocol codec (docs/wire-protocol.md, PROTOCOL_VERSION 1.4).
   #
   # A frame is [type:u8][len:u32][payload]; len is the total including the 5-byte header.
   # Big-endian throughout; strings are [len:u32][utf8 bytes], not null-terminated.
   module Protocol
     MAGIC = 0x4E55_5341 # "NUSA"
     MAJOR = 1
-    # Request minor 1 to receive the typed RowDescription (per-column type tags). A 1.0 server
-    # ignores it and answers with the classic untyped form, which the driver still handles.
-    MINOR = 1
+    # Request minor 4 to receive column types and the types of a statement's parameters. An older
+    # server answers at its own minor, in the older forms, which the driver still handles.
+    MINOR = 4
     HEADER_LEN = 5
     MAX_FRAME_LEN = 256 * 1024 * 1024
     SCRAM_MECHANISM = 'SCRAM-SHA-256'
@@ -22,6 +22,8 @@ module NusaDB
     T_BIND = 'B'.ord
     T_DESCRIBE = 'D'.ord
     T_EXECUTE = 'E'.ord
+    T_CLOSE = 'C'.ord
+    T_CANCEL = 'K'.ord # on a connection of its own: [pid:u32][secret:u32]
     T_SYNC = 'Y'.ord
     T_SASL_INITIAL = 'p'.ord
     T_SASL_RESPONSE = 'r'.ord
@@ -38,6 +40,8 @@ module NusaDB
     B_ERROR = 'E'.ord
     B_ROW_DESCRIPTION = 'T'.ord
     B_ROW_DESCRIPTION_TYPED = 'y'.ord # protocol 1.1 (typed columns)
+    B_ROW_DESCRIPTION_META = 'm'.ord # protocol 1.4 (typed columns with metadata)
+    B_PARAMETER_DESCRIPTION = 't'.ord # with type tags from protocol 1.4
     B_DATA_ROW = 'D'.ord
     B_COPY_IN = 'G'.ord   # CopyInResponse (§12.1)
     B_COPY_OUT = 'H'.ord  # CopyOutResponse (§12.2)
@@ -51,12 +55,34 @@ module NusaDB
       0x00 => 'UNKNOWN', 0x01 => 'BOOL', 0x02 => 'INT', 0x03 => 'FLOAT', 0x04 => 'NUMERIC',
       0x05 => 'TEXT', 0x06 => 'BYTES', 0x07 => 'DATE', 0x08 => 'TIME', 0x09 => 'TIMETZ',
       0x0A => 'TIMESTAMP', 0x0B => 'TIMESTAMPTZ', 0x0C => 'INTERVAL', 0x0D => 'UUID',
-      0x0E => 'JSON', 0x0F => 'ARRAY', 0x10 => 'VECTOR'
+      0x0E => 'JSON', 0x0F => 'ARRAY', 0x10 => 'VECTOR', 0x11 => 'MACADDR', 0x12 => 'INET',
+      0x13 => 'CIDR', 0x14 => 'BIT', 0x15 => 'VARBIT', 0x16 => 'RANGE', 0x17 => 'MACADDR8',
+      0x18 => 'GEOMETRY', 0x19 => 'TSVECTOR', 0x1A => 'TSQUERY', 0x1B => 'XML'
     }.freeze
 
-    # Canonical type name for a RowDescriptionTyped type tag (UNKNOWN if unrecognised).
+    TAG_UNKNOWN = 0x00
+    TAG_BOOL = 0x01
+    TAG_INT = 0x02
+    TAG_FLOAT = 0x03
+    TAG_NUMERIC = 0x04
+    TAG_TEXT = 0x05
+    TAG_BYTES = 0x06
+    TAG_DATE = 0x07
+    TAG_TIME = 0x08
+    TAG_TIMETZ = 0x09
+    TAG_TIMESTAMP = 0x0A
+    TAG_TIMESTAMPTZ = 0x0B
+    TAG_JSON = 0x0E
+    TAG_ARRAY = 0x0F
+    TAG_VECTOR = 0x10
+    TAG_RANGE = 0x16
+    TAG_GEOMETRY = 0x18
+    # The bit set over the element's tag for an array whose element type is known (protocol 1.2).
+    TAG_ARRAY_OF = 0x80
+
+    # Canonical type name for a type tag (UNKNOWN if unrecognised).
     def self.type_name(tag)
-      TYPE_TAGS.fetch(tag, 'UNKNOWN')
+      (tag & TAG_ARRAY_OF).zero? ? TYPE_TAGS.fetch(tag, 'UNKNOWN') : 'ARRAY'
     end
 
     # Auth sub-codes.
@@ -108,8 +134,21 @@ module NusaDB
       frame(T_QUERY, str(sql))
     end
 
-    def parse(name, sql)
-      frame(T_PARSE, str(name) + str(sql) + u16(0))
+    # +types+ holds one type tag per parameter; none, or TAG_UNKNOWN, leaves it to the server.
+    def parse(name, sql, types = [])
+      frame(T_PARSE, str(name) + str(sql) + u16(types.length) + types.pack('C*'))
+    end
+
+    def describe_statement(name)
+      frame(T_DESCRIBE, 'S'.b + str(name))
+    end
+
+    def close_statement(name)
+      frame(T_CLOSE, 'S'.b + str(name))
+    end
+
+    def cancel(pid, secret)
+      frame(T_CANCEL, u32(pid) + u32(secret))
     end
 
     def bind(portal, statement, values)
@@ -153,58 +192,44 @@ module NusaDB
     end
   end
 
-  # Reads the protocol's primitive encodings from a payload buffer.
+  # Reads the protocol's primitive encodings from a payload buffer. Reading past its end raises.
   class Reader
     def initialize(buf)
       @buf = buf
       @pos = 0
     end
 
+    def take(n)
+      raise NusaError.new('nusadb: truncated message', '08P01') if n > @buf.bytesize - @pos
+
+      s = @buf.byteslice(@pos, n)
+      @pos += n
+      s
+    end
+
     def u8
-      v = @buf.getbyte(@pos)
-      @pos += 1
-      v
+      take(1).getbyte(0)
     end
 
     def u16
-      v = @buf.byteslice(@pos, 2).unpack1('n')
-      @pos += 2
-      v
+      take(2).unpack1('n')
     end
 
     def u32
-      v = @buf.byteslice(@pos, 4).unpack1('N')
-      @pos += 4
-      v
+      take(4).unpack1('N')
     end
 
     def str
-      n = u32
-      s = @buf.byteslice(@pos, n)
-      @pos += n
-      s.force_encoding(Encoding::UTF_8)
+      take(u32).force_encoding(Encoding::UTF_8)
     end
 
     def rest
-      s = @buf.byteslice(@pos, @buf.bytesize - @pos)
-      @pos = @buf.bytesize
-      s
+      take(@buf.bytesize - @pos)
     end
 
     # Decode a Fields list; a nil entry is SQL NULL.
     def fields
-      n = u16
-      out = []
-      n.times do
-        if u8.zero?
-          out << nil
-        else
-          len = u32
-          out << @buf.byteslice(@pos, len)
-          @pos += len
-        end
-      end
-      out
+      Array.new(u16) { u8.zero? ? nil : take(u32) }
     end
   end
 end

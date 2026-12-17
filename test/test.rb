@@ -1,9 +1,12 @@
 # frozen_string_literal: true
 
 # Integration tests for the NusaDB Ruby driver against a real server.
-# Run: ruby drivers/ruby/test/test.rb   (after `cargo build -p nusadb-server`).
+# Run: NUSADB_SERVER_BIN=/path/to/nusadb-server ruby test/test.rb
 
+require 'fileutils'
+require 'openssl'
 require 'socket'
+require 'tmpdir'
 require_relative 'server'
 require_relative '../lib/nusadb'
 
@@ -12,8 +15,11 @@ unless TestServer.available?
   exit 0
 end
 
-def start_server(*extra)
-  TestServer.start(*extra)
+# Runs far longer than any test waits.
+SLOW_QUERY = 'SELECT count(*) FROM generate_series(1, 1000000000) g'
+
+def start_server(*extra, host: '127.0.0.1')
+  TestServer.start(*extra, host: host)
 end
 
 def stop_server(server)
@@ -34,6 +40,51 @@ end
 
 def expect(condition, what)
   raise "expectation failed: #{what}" unless condition
+end
+
+# Expect the block to raise a NusaError with this SQLSTATE.
+def expect_error(sql_state)
+  yield
+rescue NusaDB::NusaError => e
+  expect(e.sql_state == sql_state, "SQLSTATE #{e.sql_state} == #{sql_state}: #{e.message}")
+else
+  raise "expectation failed: SQLSTATE #{sql_state}, but nothing was raised"
+end
+
+# A CA, a server certificate for 127.0.0.1 and a client certificate, in a new directory. They are
+# made on every run so that no key is kept in the repository.
+def make_certificates
+  dir = Dir.mktmpdir('nusadb-ruby-tls-')
+  make = lambda do |name, issuer, issuer_key, serial, extensions|
+    key = OpenSSL::PKey::RSA.new(2048)
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = serial
+    cert.subject = OpenSSL::X509::Name.parse("/CN=nusadb test #{name}")
+    cert.issuer = issuer ? issuer.subject : cert.subject
+    cert.public_key = key.public_key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 86_400
+    ef = OpenSSL::X509::ExtensionFactory.new
+    ef.subject_certificate = cert
+    ef.issuer_certificate = issuer || cert
+    extensions.each { |oid, value, critical| cert.add_extension(ef.create_extension(oid, value, critical)) }
+    cert.sign(issuer_key || key, OpenSSL::Digest.new('SHA256'))
+    [cert, key]
+  end
+  ca, ca_key = make.call('ca', nil, nil, 1, [%w[basicConstraints CA:TRUE] + [true], %w[keyUsage keyCertSign] + [true]])
+  cert, key = make.call('server', ca, ca_key, 2, [%w[basicConstraints CA:FALSE] + [false],
+                                                  %w[extendedKeyUsage serverAuth] + [false],
+                                                  ['subjectAltName', 'IP:127.0.0.1', false]])
+  client, client_key = make.call('client', ca, ca_key, 3, [%w[basicConstraints CA:FALSE] + [false],
+                                                          %w[extendedKeyUsage clientAuth] + [false]])
+  files = { ca: ca.to_pem, cert: cert.to_pem, key: key.to_pem, client_cert: client.to_pem, client_key: client_key.to_pem }
+  paths = { dir: dir }
+  files.each do |name, pem|
+    paths[name] = File.join(dir, "#{name}.pem")
+    File.write(paths[name], pem)
+  end
+  paths
 end
 
 trust = start_server
@@ -242,9 +293,326 @@ begin
     expect(rows == [[1], [3], [4]], 'savepoint kept 1,3,4 (2 rolled back)')
     conn.close
   end
+
+  check('parameters reach the column unchanged') do
+    conn = NusaDB.connect(port: port, user: 'u')
+    zoned = Time.new(2026, 1, 2, 3, 4, Rational(5678, 1000), '+02:00')
+    # [column type, bound value, value read back]
+    cases = [
+      ['BIGINT', 5, 5],
+      ['BIGINT', '9007199254740993', 9_007_199_254_740_993],
+      ['BIGINT', 5.0, 5],
+      ['NUMERIC', 2**70, BigDecimal((2**70).to_s)],
+      ['FLOAT', 0.1 + 0.2, 0.1 + 0.2],
+      ['FLOAT', 1.0e25, 1.0e25],
+      ['FLOAT', Float::INFINITY, Float::INFINITY],
+      ['FLOAT', '1.5', 1.5],
+      ['NUMERIC(20,2)', '1.50', BigDecimal('1.50')],
+      ['NUMERIC(20,4)', BigDecimal('1.2345'), BigDecimal('1.2345')],
+      ['NUMERIC(20,2)', 1.25, BigDecimal('1.25')],
+      ['TEXT', '007', '007'],
+      ['TEXT', 'true', 'true'],
+      ['TEXT', '1e3', '1e3'],
+      ['TEXT', '', ''],
+      ['TEXT', 5, '5'],
+      ['TEXT', :sym, 'sym'],
+      ['TEXT', "caf\u00e9".encode('ISO-8859-1'), "caf\u00e9"], # text in another encoding arrives as UTF-8
+      ['BOOL', false, false],
+      ['BOOL', 't', true],
+      ['BYTEA', "\x00\xff'\\".b, "\x00\xff'\\".b],
+      ['BYTEA', '\x00ff', "\x00\xff".b],
+      ['DATE', Date.new(2026, 1, 2), Date.new(2026, 1, 2)],
+      ['DATE', zoned, Date.new(2026, 1, 2)],
+      ['TIME', zoned, '03:04:05.678'],
+      ['TIMETZ', zoned, '03:04:05.678+02'],
+      ['TIMESTAMP', zoned, Time.utc(2026, 1, 2, 3, 4, Rational(5678, 1000))],
+      ['TIMESTAMPTZ', zoned, Time.utc(2026, 1, 2, 1, 4, Rational(5678, 1000))],
+      ['INTERVAL', '1 day 02:00:00', '1 day 02:00:00'],
+      ['UUID', '550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440000'],
+      ['JSON', { 'a' => [1, 'b'] }, { 'a' => [1, 'b'] }],
+      ['JSON', '{"a": 1}', { 'a' => 1 }],
+      ['JSON', [1, 2], [1, 2]],
+      ['INT[]', [1, 2, nil], ['1', '2', nil]],
+      ['TEXT[]', ['a"b', 'c\\d', 'NULL', 'x,y', ''], ['a"b', 'c\\d', 'NULL', 'x,y', '']],
+      ['VECTOR(3)', [1, 2.5, 3], '[1,2.5,3]'],
+      ['INET', '10.0.0.1', '10.0.0.1'],
+      ['BIT(3)', '101', '101'],
+      ['INT4RANGE', '[1,5)', '[1,5)']
+    ]
+    cases.each_with_index do |(type, value, want), i|
+      label = "#{type} case #{i}"
+      conn.query("CREATE TABLE rb_param_#{i} (v #{type})")
+      conn.query("INSERT INTO rb_param_#{i} VALUES ($1)", [value])
+      got = conn.query("SELECT v FROM rb_param_#{i}").rows[0][0]
+      expect(got == want && got.class == want.class, "#{label}: got #{got.inspect}")
+      same = conn.query("SELECT count(*) FROM rb_param_#{i} WHERE v = $1", [value]).rows[0][0]
+      expect(same == 1, "#{label}: compares equal to itself")
+    end
+    conn.close
+  end
+
+  check('values that cannot be bound are refused') do
+    conn = NusaDB.connect(port: port, user: 'u')
+    conn.query('CREATE TABLE rb_refused (t TEXT, n INT)')
+    expect_error('42804') { conn.query('INSERT INTO rb_refused (t) VALUES ($1)', [['a']]) }
+    expect_error('42804') { conn.query('INSERT INTO rb_refused (n) VALUES ($1)', ["\xff\x00".b]) }
+    expect_error('22021') { conn.query("SELECT '\xff'".b) }
+    expect(conn.query('SELECT count(*) FROM rb_refused').rows == [[0]], 'nothing was stored; still usable')
+    conn.close
+  end
+
+  check('a prepared statement takes values of changing types') do
+    conn = NusaDB.connect(port: port, user: 'u')
+    conn.query('CREATE TABLE rb_retype (n NUMERIC, t TEXT)')
+    stmt = conn.prepare('INSERT INTO rb_retype VALUES ($1, $2)')
+    [[1, 'a'], [nil, nil], ['2.5', 7], [3.25, 'b'], [4, 'c']].each { |params| stmt.execute(params) }
+    rows = conn.query('SELECT n, t FROM rb_retype').rows.map { |n, t| [n&.to_s('F'), t] }
+    expect(rows == [['1.0', 'a'], [nil, nil], ['2.5', '7'], ['3.25', 'b'], ['4.0', 'c']], "rows #{rows.inspect}")
+    expect_error('22P02') { stmt.execute(%w[abc x]) }
+    expect(stmt.execute([5, 'd']).affected == 1, 'usable after an error')
+    conn.close
+  end
+
+  check('several statements give several results') do
+    conn = NusaDB.connect(port: port, user: 'u')
+    result = conn.query('SELECT 1 AS a; SELECT 2 AS b, 3 AS c')
+    expect(result.columns == %w[a] && result.rows == [[1]], 'first result')
+    second = result.next_result
+    expect(second && second.columns == %w[b c] && second.rows == [[2, 3]], 'second result')
+    expect(second.next_result.nil?, 'no third')
+    conn.close
+  end
+
+  check('COPY through the wrong method is refused') do
+    require 'stringio'
+    conn = NusaDB.connect(port: port, user: 'u')
+    conn.query('CREATE TABLE rb_copy_misuse (id INT)')
+    conn.query('INSERT INTO rb_copy_misuse VALUES (1)')
+    copy_in = 'COPY rb_copy_misuse FROM STDIN'
+    copy_out = 'COPY rb_copy_misuse TO STDOUT'
+    [
+      -> { conn.query(copy_in) },
+      -> { conn.query(copy_out) },
+      -> { conn.copy_in(copy_out, "2\n") },
+      -> { conn.copy_out(copy_in, StringIO.new) }
+    ].each do |call|
+      expect_error('0A000') { call.call }
+      expect(conn.query('SELECT count(*) FROM rb_copy_misuse').rows == [[1]], 'connection usable')
+    end
+    failing = Object.new
+    def failing.write(_data)
+      raise IOError, 'sink failed'
+    end
+    raised = begin
+      conn.copy_out(copy_out, failing)
+      nil
+    rescue IOError => e
+      e.message
+    end
+    expect(raised == 'sink failed', "the sink's error is raised: #{raised.inspect}")
+    expect(conn.query('SELECT 7').rows == [[7]], 'connection usable')
+    conn.close
+  end
+
+  check('commit of a failed transaction raises') do
+    conn = NusaDB.connect(port: port, user: 'u')
+    conn.query('CREATE TABLE rb_failed_tx (id INT PRIMARY KEY)')
+    conn.begin_transaction
+    expect(conn.transaction_status == :in_transaction, 'in a transaction')
+    conn.query('INSERT INTO rb_failed_tx VALUES (1)')
+    expect_error('23505') { conn.query('INSERT INTO rb_failed_tx VALUES (1)') }
+    expect(conn.transaction_status == :failed, 'failed')
+    expect_error('25P02') { conn.commit }
+    expect(!conn.in_transaction?, 'the transaction is over')
+    expect(conn.query('SELECT count(*) FROM rb_failed_tx').rows == [[0]], 'nothing was stored')
+    conn.query('BEGIN')
+    expect(conn.in_transaction?, 'after a plain BEGIN')
+    conn.rollback
+    expect(!conn.in_transaction?, 'after rollback')
+    conn.close
+  end
+
+  check('an interrupted response never reaches a later query') do
+    require 'timeout'
+    conn = NusaDB.connect(port: port, user: 'u')
+    begin
+      Timeout.timeout(0.5) { conn.query(SLOW_QUERY) }
+      raise 'the query was not interrupted'
+    rescue Timeout::Error
+      nil
+    end
+    expect_error('08006') { conn.query('SELECT 5') }
+    expect_error('08003') { conn.query('SELECT 6') }
+    expect(conn.closed?, 'the connection is closed')
+  end
+
+  check('timeout cancels the statement') do
+    conn = NusaDB.connect(port: port, user: 'u', timeout: 0.5)
+    started = Time.now
+    expect_error('57014') { conn.query(SLOW_QUERY) }
+    expect(Time.now - started < 8, 'it did not run to its end')
+    expect(conn.query('SELECT 3').rows == [[3]], 'the next query gets its own result')
+    conn.close
+  end
+
+  check('cancel from another thread') do
+    conn = NusaDB.connect(port: port, user: 'u')
+    canceller = Thread.new do
+      sleep 1
+      conn.cancel
+    end
+    expect_error('57014') { conn.query(SLOW_QUERY) }
+    canceller.join
+    expect(conn.query('SELECT 4').rows == [[4]], 'connection usable')
+    conn.close
+  end
+
+  check('a closed connection says so') do
+    conn = NusaDB.connect(port: port, user: 'u')
+    stmt = conn.prepare('SELECT 1')
+    conn.close
+    conn.close
+    expect_error('08003') { conn.query('SELECT 1') }
+    expect_error('08003') { stmt.execute }
+  end
+
+  check('unused prepared statements are freed') do
+    conn = NusaDB.connect(port: port, user: 'u')
+    stmt = conn.prepare('SELECT 1')
+    name = stmt.name
+    expect(conn.run_statement(name, [], nil, []).rows == [[1]], 'the statement is there')
+    stmt.close
+    expect(conn.query('SELECT 8').rows == [[8]], 'the request that frees it')
+    expect_error('26000') { conn.run_statement(name, [], nil, []) }
+    conn.close
+  end
+
+  check('connection options are checked') do
+    [{ tls: 'yes' }, { tls_ca: '/x' }, { timeout: 0 }, { connect_timeout: -1 }, { tls: true, tls_cert: '/x' }].each do |options|
+      threw = begin
+        NusaDB.connect(port: port, user: 'u', **options)
+        false
+      rescue ArgumentError
+        true
+      end
+      expect(threw, "refused: #{options.inspect}")
+    end
+  end
+
+  check('truncated messages are refused') do
+    expect_error('08P01') { NusaDB::Reader.new("\x00\x00\x00\x09abc".b).str }
+  end
 ensure
   stop_server(trust)
 end
+
+ipv6 = begin
+  TCPServer.new('::1', 0).close
+  true
+rescue SystemCallError, SocketError
+  false
+end
+if ipv6
+  server = start_server(host: '::1')
+  begin
+    check('IPv6 host') do
+      ['::1', '[::1]'].each do |host|
+        conn = NusaDB.connect(host: host, port: server[:port], user: 'u')
+        expect(conn.query('SELECT 1').rows == [[1]], host)
+        conn.close
+      end
+    end
+  ensure
+    stop_server(server)
+  end
+else
+  puts 'skip - IPv6 host (no IPv6 here)'
+end
+
+certs = make_certificates
+begin
+  tls = start_server('--tls-cert', certs[:cert], '--tls-key', certs[:key], '--auth-user', 'alice:secret')
+  begin
+    opts = { port: tls[:port], user: 'alice', password: 'secret' }
+
+    check('TLS with a verified certificate') do
+      conn = NusaDB.connect(**opts, tls: true, tls_ca: certs[:ca])
+      big = 'x' * 3_000_000
+      expect(conn.query('SELECT length($1)', [big]).rows == [[3_000_000]], 'a large parameter arrives whole')
+      expect(conn.query("SELECT repeat('y', 3000000)").rows[0][0] == 'y' * 3_000_000, 'a large value comes back')
+      expect(conn.poll(0.2).nil?, 'polling waits and returns')
+      conn.listen('tls_chan')
+      conn.notify('tls_chan', 'hi')
+      note = conn.poll(5)
+      expect(note && note.payload == 'hi', 'a notification arrives')
+      conn.close
+    end
+
+    check('TLS refuses what it cannot verify') do
+      expect_error('08001') { NusaDB.connect(**opts, tls: true) }
+      expect_error('08001') { NusaDB.connect(**opts, tls: true, tls_ca: certs[:ca], tls_server_name: 'other.example') }
+    end
+
+    check('TLS without verification') do
+      conn = NusaDB.connect(**opts, tls: 'skip-verify')
+      expect(conn.query('SELECT 1').rows == [[1]], 'query')
+      conn.close
+    end
+
+    check('TLS timeout cancels over TLS') do
+      conn = NusaDB.connect(**opts, tls: true, tls_ca: certs[:ca], timeout: 1.5)
+      expect_error('57014') { conn.query(SLOW_QUERY) }
+      expect(conn.query('SELECT 1').rows == [[1]], 'connection usable')
+      conn.close
+    end
+
+    check('a plain connection to a TLS server fails in time') do
+      started = Time.now
+      threw = begin
+        NusaDB.connect(**opts, connect_timeout: 2)
+        false
+      rescue NusaDB::NusaError
+        true
+      end
+      expect(threw && Time.now - started < 5, 'refused within the connect timeout')
+    end
+  ensure
+    stop_server(tls)
+  end
+
+  mutual = start_server('--tls-cert', certs[:cert], '--tls-key', certs[:key], '--tls-client-ca', certs[:ca])
+  begin
+    check('TLS client certificate') do
+      opts = { port: mutual[:port], user: 'u', tls: true, tls_ca: certs[:ca] }
+      threw = begin
+        NusaDB.connect(**opts).query('SELECT 1')
+        false
+      rescue NusaDB::NusaError
+        true
+      end
+      expect(threw, 'refused without a certificate')
+      conn = NusaDB.connect(**opts, tls_cert: certs[:client_cert], tls_key: certs[:client_key])
+      expect(conn.query('SELECT 1').rows == [[1]], 'accepted with one')
+      conn.close
+    end
+  ensure
+    stop_server(mutual)
+  end
+ensure
+  FileUtils.remove_entry(certs[:dir])
+end
+
+check('SCRAM escapes the user name') do
+  first = NusaDB::Scram.new('a,b=c').full_client_first
+  expect(first.include?('n=a=2Cb=3Dc,r='), first)
+end
+
+check('SCRAM refuses a nonce that is not an extension of its own') do
+  expect_error('28000') do
+    NusaDB::Scram.new('u').client_final('pw', "r=someone-else,s=#{['salt'].pack('m0')},i=4096")
+  end
+end
+
 
 auth = start_server('--auth-user', 'alice:secret')
 begin

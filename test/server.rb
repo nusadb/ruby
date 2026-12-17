@@ -2,8 +2,8 @@
 
 # Booting a real NusaDB server for the test suites, from whichever source is available:
 #
-#   1. a `nusadb-server` binary, which is how these tests run from inside the engine workspace
-#      (`cargo build -p nusadb-server`); or
+#   1. a `nusadb-server` binary: the one NUSADB_SERVER_BIN names (how CI runs them), or one built in
+#      the engine workspace (`cargo build -p nusadb-server`); or
 #   2. the published container image, which is how they run anywhere else -- CI included, since this
 #      repository ships the driver on its own and has no engine to build.
 #
@@ -33,6 +33,13 @@ module TestServer
   end
 
   def binary
+    named = ENV['NUSADB_SERVER_BIN']
+    if named && !named.empty?
+      raise "NUSADB_SERVER_BIN names no file: #{named}" unless File.file?(named)
+
+      return named
+    end
+
     bases = []
     env = ENV['CARGO_TARGET_DIR']
     bases << env if env && !env.empty?
@@ -58,18 +65,18 @@ module TestServer
     'no nusadb-server binary (run `cargo build -p nusadb-server`) and NUSADB_SERVER_IMAGE is unset'
   end
 
-  def free_port
-    server = TCPServer.new('127.0.0.1', 0)
+  def free_port(host = '127.0.0.1')
+    server = TCPServer.new(host, 0)
     port = server.addr[1]
     server.close
     port
   end
 
-  def wait_ready(port, timeout)
+  def wait_ready(port, timeout, host = '127.0.0.1')
     deadline = Time.now + timeout
     while Time.now < deadline
       begin
-        TCPSocket.new('127.0.0.1', port).close
+        TCPSocket.new(host, port).close
         return
       rescue SystemCallError
         sleep 0.1
@@ -82,23 +89,25 @@ module TestServer
   # suites can ask for a server with, say, --auth-user.
   # NUSADB_SERVER_IMAGE wins over a binary that happens to be lying around: it is set on purpose,
   # and the point of setting it is to test against that image.
-  def start(*extra)
-    port = free_port
-    handle = image ? start_container(image, port, extra) : start_process(binary, port, extra)
+  # +host+ is where a binary listens; a container always listens on 127.0.0.1.
+  def start(*extra, host: '127.0.0.1')
+    port = free_port(host)
+    handle = image ? start_container(image, port, extra) : start_process(binary, port, extra, host)
     # A container has an image to pull and a runtime to start before the server even runs, so it
     # gets a longer grace period than a binary already sitting on disk.
-    wait_ready(port, image ? 60 : 15)
+    wait_ready(port, image ? 60 : 15, host)
     handle
   rescue StandardError
     stop(handle) if handle
     raise
   end
 
-  def start_process(bin, port, extra)
+  def start_process(bin, port, extra, host)
     dir = Dir.mktmpdir('nusadb-ruby-')
+    address = host.include?(':') ? "[#{host}]:#{port}" : "#{host}:#{port}"
     pid = spawn(
       { 'RUST_LOG' => 'error' },
-      bin, '--listen', "127.0.0.1:#{port}", '--data-dir', dir,
+      bin, '--listen', address, '--data-dir', dir,
       *extra,
       out: File::NULL, err: File::NULL
     )
@@ -108,10 +117,13 @@ module TestServer
   # The container listens on 0.0.0.0 because it has to be reachable from outside its own network
   # namespace, and is published on 127.0.0.1 only, so a test server is never exposed to the network.
   # --data-dir is the image's own default, which is the one path its unprivileged user can write to.
+  # A file named among the server's arguments (a TLS certificate, say) is mounted at the same path.
   def start_container(image, port, extra)
+    mounts = extra.select { |arg| File.file?(arg) }.map { |path| File.dirname(File.expand_path(path)) }.uniq
     argv = [
       'docker', 'run', '--detach', '--rm',
       '--publish', "127.0.0.1:#{port}:#{port}",
+      *mounts.flat_map { |dir| ['--volume', "#{dir}:#{dir}:ro"] },
       image,
       '--listen', "0.0.0.0:#{port}", '--data-dir', '/var/lib/nusadb',
       *extra
@@ -139,8 +151,8 @@ module TestServer
     end
   end
 
-  def with(*extra)
-    handle = start(*extra)
+  def with(*extra, host: '127.0.0.1')
+    handle = start(*extra, host: host)
     yield handle[:port]
   ensure
     stop(handle)
