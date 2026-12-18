@@ -9,7 +9,7 @@
 #
 # Set NUSADB_SERVER_IMAGE to opt into (2), e.g.
 #
-#     NUSADB_SERVER_IMAGE=nusadb/nusadb:0.1.0.Beta ruby test/test.rb
+#     NUSADB_SERVER_IMAGE=nusadb/nusadb:latest ruby test/test.rb
 #
 # It is never chosen implicitly: `ruby test/test.rb` on a laptop with Docker installed should not
 # quietly pull a 100 MB image nobody asked for.
